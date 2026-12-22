@@ -29,8 +29,17 @@ def estimate_luma(frame_bgr):
     return float((0.114 * sample[:, :, 0] + 0.587 * sample[:, :, 1] + 0.299 * sample[:, :, 2]).mean())
 
 
+def camera_size(frame):
+    """Use the same resolution limit during video replay and live inference."""
+    import cv2
+    scale = 640 / max(frame.shape[:2])
+    if scale >= 1:
+        return frame
+    return cv2.resize(frame, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+
+
 class LowLightEnhancer:
-    """Applies gamma + mild denoising + LAB CLAHE only when a frame is genuinely dim."""
+    """Use edge-preserving enhancement when dim, metering the signer in backlight."""
 
     def __init__(self, dark_threshold=DARK_THRESHOLD, target_luma=TARGET_LUMA,
                  min_gamma=MIN_GAMMA, denoise_threshold=DENOISE_THRESHOLD):
@@ -45,6 +54,12 @@ class LowLightEnhancer:
         self._clahe_mild = cv2.createCLAHE(clipLimit=1.5, tileGridSize=(8, 8))
         self._clahe_strong = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(8, 8))
 
+        self.reset()
+
+    def reset(self):
+        self.level = None
+        self.too_dark = False
+
     def _gamma_lut(self, gamma):
         rounded = round(gamma, 2)
         if self._cached_gamma != rounded:
@@ -56,13 +71,29 @@ class LowLightEnhancer:
             self._cached_lut = table
         return self._cached_lut
 
-    def enhance(self, frame_bgr):
+    def enhance(self, frame_bgr, enabled=True):
         """Return (processed_frame, was_enhanced, estimated_luma)."""
-        luma = estimate_luma(frame_bgr)
-        gamma = compute_gamma(luma, self.dark_threshold, self.target_luma, self.min_gamma)
-        if gamma >= 0.96:
-            return frame_bgr, False, luma
         cv2 = self._cv2
+        # Limit the influence of bright walls and windows behind the signer.
+        h, w = frame_bgr.shape[:2]
+        center = frame_bgr[h//7:h - h//7, w//4:w - w//4]
+        global_luma = estimate_luma(frame_bgr)
+        local = estimate_luma(center)
+        # Ignore small center/background differences in uniformly dim rooms.
+        backlight = np.clip((global_luma - local - 15.) / 35., 0., 1.)
+        luma = float(global_luma + .85 * backlight * (local - global_luma))
+        self.too_dark = local < 8 or global_luma < 6
+        if self.too_dark or not enabled:
+            self.level = None
+            return frame_bgr, False, luma
+        if not backlight or self.level is None or abs(luma - self.level) > 32:
+            self.level = luma
+        else:
+            self.level = .8 * self.level + .2 * luma
+        gamma = compute_gamma(self.level, self.dark_threshold, self.target_luma, self.min_gamma)
+        if gamma >= .96:
+            return frame_bgr, False, luma
+        # Bilateral filtering preserves finger boundaries better than spatial blurring.
         brightened = cv2.LUT(frame_bgr, self._gamma_lut(gamma))
         lab = cv2.cvtColor(brightened, cv2.COLOR_BGR2LAB)
         lightness, a_chan, b_chan = cv2.split(lab)

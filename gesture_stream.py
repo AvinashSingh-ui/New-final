@@ -154,6 +154,8 @@ class GestureStream:
             self.drop_streak += 1
             if self.drop_streak >= self.max_drop_frames:
                 self.reset()
+                # Stay in the lost state until a tracked wrist returns.
+                self.drop_streak = self.max_drop_frames
                 return Decision("Hands not tracked")
             self.prev_was_low = False
             self.prev_arms = None
@@ -184,6 +186,9 @@ class GestureStream:
         # This prevents the last confident sign from persisting through a change.
         raw_gap = scores[best] - np.max(np.delete(scores, best))
         gap = self.average[best] - self.average[runner_up]
+        if self.classes[best] == "Other" or self.classes[np.argmax(scores)] == "Other":
+            self.candidate, self.streak = None, 0
+            return Decision("Unclear - try a supported gesture", scores=top)
         if min(scores[best], self.average[best]) < self.threshold:
             self.candidate, self.streak = None, 0
             return Decision("Unclear - low confidence", scores=top)

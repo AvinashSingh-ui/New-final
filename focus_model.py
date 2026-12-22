@@ -1,0 +1,93 @@
+"""Portable 10-sign model. The eleventh output is a rejection class, never a symptom."""
+
+import numpy as np
+
+from gesture_data import ROOT, mirror_sequence
+
+LABELS = ("I_Need_rest", "Suffering_with_Cough", "I_have_Fever",
+          "Suffering_with_Stomach_pain", "I_have_Chest_Pain", "I_have_Shoulder_pain",
+          "I_have_Throat_Infection", "I_have_tingling_hands", "Suffering_with_Arm_pain",
+          "I_have_headche", "Other")
+LENGTH = 22
+STRICT_CONFIG = dict(threshold=.70, margin=.30, stable=5)
+MODEL_FILE = ROOT / "focus10.npz"
+
+
+def encode(centered):
+    """Encode a batch of shoulder-centered sequences, keeping missing-hand masks.
+
+    MediaPipe reports x and y as fractions of different image dimensions.
+    Measure x in shoulder spans and y in torso lengths so portrait clips and
+    widescreen webcams have similar body coordinates. Fall back to the pose
+    fingertips when detailed hand tracking drops out.
+    """
+    batch, steps = centered.shape[:2]
+    flat = centered.reshape(-1, 258)
+    p = flat[:, :132].reshape(-1, 33, 4)
+    h = flat[:, 132:].reshape(-1, 2, 21, 3)
+    width = np.abs(p[:, 11, 0] - p[:, 12, 0]).clip(.055, 1.5)
+    height = p[:, 23:25, 1].mean(axis=1)
+    height = np.where(height > .05, height, np.maximum(-2.4 * p[:, 0, 1], .1))
+    scale = np.stack([width, height], axis=-1)[:, None, :]
+    xy = p[:, :, :2] / scale
+    head = xy[:, [0, 7, 8, 9, 10]]
+    elbows, wrists = xy[:, 13:15], xy[:, 15:17]
+    pose_tip = xy[:, 17:23].reshape(-1, 3, 2, 2).mean(1)
+    detected = np.any(h != 0, axis=(2, 3))
+    hand_xy = h[:, :, :, :2] / scale[:, :, None, :]
+    tips = hand_xy[:, :, [4, 8, 12, 16, 20]]
+    end = np.where(detected[..., None], tips.mean(2), pose_tip)
+    palm = np.where(detected[..., None], hand_xy[:, :, [0, 5, 9, 13, 17]].mean(2),
+                    .5 * (wrists + pose_tip))
+    depth = (p[:, 13:17, 2] - np.tile(p[:, 11:13, 2], (1, 2))) / width[:, None]
+    # Contact distances to head, shoulders, elbows and the opposite hand.
+    targets = np.concatenate([head[:, :3], xy[:, 11:13], elbows], axis=1)
+    dist = np.linalg.norm(end[:, :, None] - targets[:, None], axis=-1)
+    relative = tips - palm[:, :, None]
+    shape = np.where(detected[:, :, None, None], relative, 0)
+    parts = [head, xy[:, 11:13, 1], elbows, wrists, end, palm, depth, dist,
+             end[:, 0] - end[:, 1], shape, detected.astype(np.float32)]
+    v = np.concatenate([a.reshape(len(p), -1) for a in parts], axis=1)
+    return v.reshape(batch, steps, -1).clip(-3, 3).astype(np.float32)
+
+
+def build_network(features):
+    import keras
+    from keras import layers as L
+    x = inp = keras.Input((LENGTH, features))
+    x = L.Conv1D(48, 3, padding="same", activation="gelu")(x)
+    x = L.LayerNormalization()(x)
+    x = L.SpatialDropout1D(.12)(x)
+    att = L.MultiHeadAttention(3, 16, dropout=.1)(x, x)
+    x = L.LayerNormalization()(L.Add()([x, att]))
+    ff = L.Dense(72, activation="gelu")(x)
+    ff = L.Dropout(.2)(ff)
+    x = L.LayerNormalization()(L.Add()([x, L.Dense(48)(ff)]))
+    x = L.Concatenate()([L.GlobalAveragePooling1D()(x), L.GlobalMaxPooling1D()(x)])
+    x = L.Dense(48, activation="gelu")(x)
+    x = L.Dropout(.25)(x)
+    return keras.Model(inp, L.Dense(len(LABELS), activation="softmax")(x))
+
+
+class FocusModel:
+    def __init__(self, path=MODEL_FILE):
+        import tensorflow as tf
+        with np.load(path, allow_pickle=False) as archive:
+            if (tuple(archive["labels"]) != LABELS or int(archive["length"]) != LENGTH
+                    or int(archive["format"]) != 1):
+                raise ValueError("Incompatible Focus 10 model or label order")
+            self.mean, self.std = archive["mean"], archive["std"]
+            self.model = build_network(len(self.mean))
+            self.model.set_weights([archive[f"w{i}"] for i in range(len(self.model.weights))])
+        self.infer = tf.function(lambda x: self.model(x, training=False),
+                                 input_signature=[tf.TensorSpec((None, LENGTH, len(self.mean)), tf.float32)])
+
+    def predict(self, centered):
+        # Average the two handedness views in one pass, even for a single live window.
+        if centered.ndim != 3 or centered.shape[1:] != (LENGTH, 258):
+            raise ValueError(f"Expected a batch of {LENGTH} centered frames")
+        flipped = mirror_sequence(centered.reshape(-1, 258)).reshape(centered.shape)
+        both = np.concatenate((centered, flipped))
+        values = ((encode(both) - self.mean) / self.std).clip(-5, 5)
+        original, mirrored = np.split(self.infer(values).numpy(), 2)
+        return .5 * (original + mirrored)
