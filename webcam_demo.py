@@ -1,9 +1,10 @@
-"""Live demo for the 20-gesture Keras model plus Idle."""
+"""Live demo for ten gestures plus Idle, with an optional legacy model."""
 import argparse
 from datetime import datetime
 import os
 from pathlib import Path
 import time
+from zipfile import is_zipfile
 
 os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
 import cv2
@@ -11,9 +12,9 @@ import mediapipe as mp
 import numpy as np
 
 from gesture_data import ROOT, extract_landmarks
-from gesture_model import load_bundle
+from focus_model import FocusModel, LABELS, LENGTH, MODEL_FILE, STRICT_CONFIG
 from gesture_stream import GestureStream, Decision
-from low_light import LowLightEnhancer
+from low_light import LowLightEnhancer, camera_size
 
 SENSITIVE_CONFIG = (0.45, 0.18, 2)
 
@@ -55,16 +56,6 @@ def draw_ui(frame, decision, debug=False, low_light_active=False,
         title = "Idle - no gesture" if decision.state == "Idle" else decision.state
         color = (245, 225, 180)
     lines = [(title, color, 0.82, 2)]
-    if (not debug and decision.state.startswith("Unclear") and decision.scores
-            and decision.scores[0][1] >= 0.25):
-        first_name, first_p = decision.scores[0]
-        if decision.state == "Unclear - close match" and len(decision.scores) > 1:
-            second_name, second_p = decision.scores[1]
-            hint = (f"Closest: {display_name(first_name)} ({first_p:.0%}) vs "
-                    f"{display_name(second_name)} ({second_p:.0%})")
-        else:
-            hint = f"Closest: {display_name(first_name)} ({first_p:.0%})"
-        lines.append((hint, (215, 215, 215), 0.50, 1))
     if debug:
         if decision.scores:
             for k, p in decision.scores[:2]:
@@ -112,10 +103,13 @@ def draw_ui(frame, decision, debug=False, low_light_active=False,
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--camera", type=int, default=0)
-    parser.add_argument("--model-dir", type=Path, default=ROOT)
-    parser.add_argument("--threshold", type=float, default=.55)
+    models = parser.add_mutually_exclusive_group()
+    models.add_argument("--legacy", action="store_true", help="Run the original 20 gestures + Idle")
+    models.add_argument("--model-dir", type=Path, help="Run a legacy Keras bundle from this directory")
+    models.add_argument("--weights", type=Path, help="Use an alternative ten-gesture .npz file")
+    parser.add_argument("--threshold", type=float, help="Minimum score (default 0.70, legacy 0.55)")
     parser.add_argument("--margin", type=float, default=.30, help="Minimum top-two probability gap")
-    parser.add_argument("--stable", type=int, default=3, help="Consecutive decisive predictions")
+    parser.add_argument("--stable", type=int, help="Consecutive decisive predictions (default 5, legacy 3)")
     parser.add_argument("--sensitive", action="store_true",
                         help="Start in Sensitive mode (threshold 0.45, margin 0.18, stable 2)")
     parser.add_argument("--det-conf", type=float, default=.45,
@@ -129,20 +123,40 @@ def main():
     args = parser.parse_args()
     if not (0.0 < args.det_conf <= 1.0 and 0.0 < args.track_conf <= 1.0):
         parser.error("--det-conf and --track-conf must be in (0, 1].")
-    model, classes, scaler = load_bundle(args.model_dir)
-    length = model.input_shape[1]
-    strict_cfg = (args.threshold, args.margin, args.stable)
+    if args.weights is not None and not args.weights.is_file():
+        parser.error(f"Cannot find checkpoint {args.weights}")
+    legacy = args.legacy or args.model_dir is not None
+    if not legacy and args.weights is None and not MODEL_FILE.is_file():
+        if any(is_zipfile(ROOT / name) for name in ("gesture_model_best.keras", "gesture_model.keras")):
+            print("focus10.npz is absent. Starting the original legacy model. "
+                  "Use the supplied Windows package for Focus 10.")
+            legacy = True
+        else:
+            parser.error("Missing focus10.npz. Extract the full runnable package, supply --weights, "
+                         "or run git lfs pull and use --legacy.")
+    if legacy:
+        from gesture_model import load_bundle
+        model, classes, scaler = load_bundle(args.model_dir or ROOT)
+        length = model.input_shape[1]
+    else:
+        model = FocusModel(args.weights or MODEL_FILE)
+        classes, length = LABELS, LENGTH
+    default_threshold = .55 if legacy else STRICT_CONFIG["threshold"]
+    default_stable = 3 if legacy else STRICT_CONFIG["stable"]
+    strict_cfg = (default_threshold if args.threshold is None else args.threshold, args.margin,
+                  default_stable if args.stable is None else args.stable)
     sensitive = bool(args.sensitive)
     threshold, margin, stable = SENSITIVE_CONFIG if sensitive else strict_cfg
     stream = GestureStream(classes, length, threshold, margin, stable)
     enhancer = LowLightEnhancer()
     low_light_enabled = not args.no_low_light
-    print(f"Loaded {len(classes)} classes, {length} frames. Press I while resting to calibrate.")
+    mode = "Legacy 20 + Idle" if legacy else "Focus 10 + Idle"
+    print(f"Loaded {mode}, {length} frames. Press I while resting to calibrate.")
     print(f"Mode: {'Sensitive' if sensitive else 'Strict'} | Low-light boost: {'ON' if low_light_enabled else 'OFF'}")
     cap = get_working_camera(args.camera)
     if cap is None:
         raise SystemExit("Cannot read webcam. Check camera permissions or use --camera 1.")
-    title = "MediGesture"
+    title = f"MediGesture | {mode}"
     holistic = mp.solutions.holistic
     capture = None
     message, message_frames, failed = "", 0, 0
@@ -157,6 +171,7 @@ def main():
                 if not ok or frame is None:
                     stream.reset()
                     capture = None
+                    enhancer.reset()
                     failed += 1
                     if failed > 10:
                         raise SystemExit("Webcam stopped delivering frames.")
@@ -168,16 +183,20 @@ def main():
                 if dt > 0:
                     inst_fps = 1.0 / dt
                     fps = inst_fps if fps == 0.0 else 0.85 * fps + 0.15 * inst_fps
-                if low_light_enabled:
-                    work_frame, low_light_active, luma = enhancer.enhance(frame)
-                else:
-                    work_frame, low_light_active, luma = frame, False, None
+                frame = camera_size(frame)
+                work_frame, low_light_active, luma = enhancer.enhance(frame, enabled=low_light_enabled)
                 # Training sees the original image orientation. Mirror only the displayed result.
-                rgb = cv2.cvtColor(work_frame, cv2.COLOR_BGR2RGB)
-                rgb.flags.writeable = False
-                results = tracker.process(rgb)
-                raw = extract_landmarks(results)
-                if capture is not None:
+                results = None
+                if not enhancer.too_dark:
+                    rgb = cv2.cvtColor(work_frame, cv2.COLOR_BGR2RGB)
+                    rgb.flags.writeable = False
+                    results = tracker.process(rgb)
+                    raw = extract_landmarks(results)
+                if enhancer.too_dark:
+                    stream.reset()
+                    capture, message_frames = None, 0
+                    decision = Decision("Too dark - add light in front")
+                elif capture is not None:
                     capture.append(raw)
                     target = max(30, length)
                     decision = Decision(f"Rest your hands  {len(capture)}/{target}")
@@ -198,15 +217,20 @@ def main():
                 else:
                     decision = stream.observe(raw)
                     if decision is None:
-                        x = scaler.transform(np.stack(stream.sequence)).astype(np.float32)
-                        probs = model(x[None, ...], training=False).numpy()[0]
+                        sequence = np.stack(stream.sequence)
+                        if legacy:
+                            x = scaler.transform(sequence).astype(np.float32)
+                            probs = model(x[None], training=False).numpy()[0]
+                        else:
+                            probs = model.predict(sequence[None])[0]
                         decision = stream.classify(probs)
                 display_frame = work_frame.copy() if low_light_active else frame
-                for points, edges in [(results.pose_landmarks, holistic.POSE_CONNECTIONS),
-                                      (results.left_hand_landmarks, holistic.HAND_CONNECTIONS),
-                                      (results.right_hand_landmarks, holistic.HAND_CONNECTIONS)]:
-                    if points:
-                        mp.solutions.drawing_utils.draw_landmarks(display_frame, points, edges)
+                if results is not None:
+                    for points, edges in [(results.pose_landmarks, holistic.POSE_CONNECTIONS),
+                                          (results.left_hand_landmarks, holistic.HAND_CONNECTIONS),
+                                          (results.right_hand_landmarks, holistic.HAND_CONNECTIONS)]:
+                        if points:
+                            mp.solutions.drawing_utils.draw_landmarks(display_frame, points, edges)
                 cv2.imshow(
                     title,
                     draw_ui(
@@ -233,6 +257,10 @@ def main():
                     stream.reset()
                     capture, message_frames = None, 0
                 elif key == ord("l"):
+                    stream.reset()
+                    enhancer.reset()
+                    tracker.reset()
+                    capture = None
                     low_light_enabled = not low_light_enabled
                     message = "Low-light boost ON" if low_light_enabled else "Low-light boost OFF"
                     message_frames = 15
@@ -241,7 +269,8 @@ def main():
                     stream.threshold, stream.margin, stream.stable = (
                         SENSITIVE_CONFIG if sensitive else strict_cfg
                     )
-                    stream.candidate, stream.streak = None, 0
+                    stream.reset()
+                    capture = None
                     message = "Sensitive mode ON" if sensitive else "Strict mode ON"
                     message_frames = 15
                 elif key == ord("d"):

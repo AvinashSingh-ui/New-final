@@ -9,3 +9,9 @@ Dataset_Frames/
 trained/
 
 replay.json
+
+# Keep local recordings, dataset fingerprints and learned weights private.
+*.npz
+*.npy
+focus_split.json
+*_split.json

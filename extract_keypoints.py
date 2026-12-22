@@ -4,7 +4,7 @@ import numpy as np
 import mediapipe as mp
 from pathlib import Path
 from gesture_data import extract_landmarks
-from low_light import LowLightEnhancer
+from low_light import LowLightEnhancer, camera_size
 
 mp_holistic = mp.solutions.holistic
 
@@ -58,6 +58,8 @@ def process_videos(input_dir, output_dir, low_light=True, det_conf=0.45,
                 
             print(f"[{idx}/{len(video_files)}] Extracting: {relative_path}")
             
+            if enhancer is not None:
+                enhancer.reset()
             holistic.reset()  # Do not propagate tracking state between people/videos.
             cap = cv2.VideoCapture(str(video_path))
             if not cap.isOpened():
@@ -72,7 +74,10 @@ def process_videos(input_dir, output_dir, low_light=True, det_conf=0.45,
                     break
                     
                 if enhancer is not None:
-                    frame, boosted, _ = enhancer.enhance(frame)
+                    frame, boosted, _ = enhancer.enhance(camera_size(frame))
+                    if enhancer.too_dark:
+                        sequence.append(np.zeros(258, np.float32))
+                        continue
                     boosted_frames += int(boosted)
                     
                 # MediaPipe requires RGB images

@@ -1,6 +1,7 @@
 """Run with python -m unittest discover -s tests -v."""
 import tempfile
 import unittest
+from zipfile import is_zipfile
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -217,6 +218,9 @@ class DatasetTests(unittest.TestCase):
 
 
 class PublishedModelTest(unittest.TestCase):
+    @unittest.skipUnless(any(is_zipfile(ROOT / name) for name in
+                             ("gesture_model_best.keras", "gesture_model.keras")),
+                         "Run git lfs pull for legacy weights")
     def test_published_bundle(self):
         from gesture_model import load_bundle
         model, labels, scaler = load_bundle(ROOT)
