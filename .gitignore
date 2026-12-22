@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+.venv/
+.venv311/
+.venv-medi/
+Dataset/
+Dataset_Keypoints/
+Dataset_Frames/
+trained/
+
+replay.json

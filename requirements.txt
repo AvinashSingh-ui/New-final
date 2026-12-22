@@ -1,0 +1,12 @@
+# Python 3.10 or 3.11. The published checkpoints use Keras 2.15 and Holistic Solutions.
+tensorflow==2.15.1
+keras==2.15.0
+numpy==1.26.4
+scikit-learn==1.7.2
+mediapipe==0.10.21
+opencv-contrib-python==4.11.0.86
+protobuf>=4.25.3,<5
+jax==0.4.30
+jaxlib==0.4.30
+matplotlib>=3.7
+h5py>=3.9
