@@ -8,6 +8,7 @@ DIZZY = "I_feel_dizzy"
 CLASSES = tuple(read_classes())
 ALL_SIGNS = CLASSES[1:]
 PARTIAL_SIGNS = tuple(s for s in ALL_SIGNS if s != DIZZY)
+PARTIAL_IDLE = ("Idle", *PARTIAL_SIGNS)
 FULL_FILE = ROOT / "gestures.npz"
 FULL_CONFIG = dict(threshold=.60, margin=.25, stable=4)
 
@@ -15,13 +16,16 @@ FULL_CONFIG = dict(threshold=.60, margin=.25, stable=4)
 def load_specialist(path):
     with np.load(path, allow_pickle=False) as archive:
         labels = tuple(archive["labels"])
-    if labels not in (ALL_SIGNS, PARTIAL_SIGNS):
-        raise ValueError("Expected 20 signs or the 19-sign supplement, in classes.txt order")
-    return FocusModel(path, labels)
+    if labels not in (ALL_SIGNS, PARTIAL_SIGNS, PARTIAL_IDLE, CLASSES):
+        raise ValueError("Expected 20 signs or the 19-sign supplement, with matching Idle and class order")
+    model = FocusModel(path, labels)
+    if "Idle" in labels and not model.contact:
+        raise ValueError("Idle checkpoints require format 2")
+    return model
 
 
 def combine(original, specialist, columns, weight=.50):
-    """Blend only shared labels, preserving the original Idle and dizzy scores."""
+    """Blend only shared labels, preserving scores outside the trained subset."""
     result = original.copy()
     shared = original[:, columns]
     mass = shared.sum(axis=1, keepdims=True)
@@ -32,8 +36,8 @@ def combine(original, specialist, columns, weight=.50):
 class FullModel:
     def __init__(self, path=None, folder=ROOT, custom=False):
         self.specialist = load_specialist(path) if path is not None else None
-        if self.specialist and self.specialist.labels == ALL_SIGNS:
-            self.labels, self.length = ALL_SIGNS, LENGTH
+        if self.specialist and self.specialist.labels in (ALL_SIGNS, CLASSES):
+            self.labels, self.length = self.specialist.labels, LENGTH
             self.mode = "Full 20 + Idle"
             return
         from gesture_model import load_bundle
@@ -47,7 +51,7 @@ class FullModel:
         self.mode = f"Legacy {len(self.labels) - 1} + Idle"
         if self.specialist:
             self.mode = "Full 20 + Idle (hybrid)"
-            self.columns = [self.labels.index(name) for name in PARTIAL_SIGNS]
+            self.columns = [self.labels.index(name) for name in self.specialist.labels]
         # Match the time span of the two models while retaining all 30 legacy positions.
         self.indices = np.rint(np.linspace(0, self.length - 1, model.input_shape[1])).astype(int)
         self.infer = tf.function(lambda x: model(x, training=False),
@@ -56,7 +60,7 @@ class FullModel:
     def predict(self, centered):
         if centered.ndim != 3 or centered.shape[1:] != (self.length, 258):
             raise ValueError(f"Expected a batch of {self.length} centered frames")
-        if self.specialist and self.specialist.labels == ALL_SIGNS:
+        if self.specialist and self.specialist.labels in (ALL_SIGNS, CLASSES):
             return self.specialist.predict(centered)
         x = centered[:, self.indices]
         scaled = self.scaler.transform(x.reshape(-1, 258)).astype(np.float32).reshape(x.shape)

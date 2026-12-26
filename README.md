@@ -34,6 +34,29 @@ Normal webcam use saves no video or keypoints. The optional argument
 `--save-idle Dataset_Keypoints/Idle` writes a keypoint clip after each successful
 calibration. Close other apps using the camera if it will not start.
 
+## Check your webcam
+
+Double-click **test_all_20.bat** or run `python webcam_demo.py --verify`.
+Calibrate with I and wait for the message to clear. Follow each prompt and
+press **Space**. After one second, perform the gesture for about 3.5 seconds.
+Hold the pose or repeat the movement until the result appears. Lower your
+hands before starting the next test. The check includes Idle and all 20
+gestures. Q exits early. A trial without a clear result stays unclear.
+
+Each run saves a local `camera_check_*.csv` with the prompt, prediction,
+other labels shown, frame count and measured brightness. The prompt does
+not enter the classifier. No video is written. Run this once in your usual
+light and once in dim light to compare results for your own camera.
+
+### Telling similar signs apart
+
+In this dataset, for **headache** raise your hands to your forehead or temples,
+then open them outwards. For **ear pain** point near the ears at ear height,
+then open your hands. Show the initial contact location clearly before
+opening your hands. For **eye pain** point just below your eyes without
+touching them. For **fever** hold a flat palm across the forehead.
+These are examples from this project, not a universal signing system.
+
 ## Supported gestures
 
 | | Phrase | | Phrase |
@@ -55,19 +78,25 @@ Idle is separate. The spelling of every dataset folder must match
 ## Models
 
 - The runnable package includes **gestures.npz** and the original Keras
-  checkpoint and scaler. The new temporal network learned 19 gestures from
+  checkpoint and scaler. The new temporal network learned 19 gestures and Idle from
   clean keypoints and synthetic dim replays where available. No usable
   dizziness clips were available. **Feel dizzy** still uses the original
-  checkpoint. Its recognition quality is unverified. Idle also uses posture
-  checks and optional calibration.
+  checkpoint. Its recognition quality is unverified. The new Idle class uses
+  reviewed resting intervals removed from gesture training windows. The app
+  also checks arm position and offers session calibration.
 - Both models see the same 22-frame interval. The original network receives
   30 resampled positions. The new network averages original and mirrored views.
-  The blend preserves the original Idle and dizziness scores. The other
-  19 scores share the remaining probability equally between the two models.
+  The new 124-feature encoder includes signed vertical offsets and distances
+  from wrists and fingertips to eyes, ears and an estimated forehead location.
+  The blend preserves the original dizziness score. For the other 20 outputs
+  (19 signs plus Idle), the two models have equal weight.
   Strict mode requires four consecutive predictions with score at least 0.60
-  and a lead of at least 0.25 over the next label.
-- A newly trained 20-sign portable checkpoint works by itself. It uses the
-  posture detector for Idle. Incorrect label order or incompatible weights
+  and a lead of at least 0.25 over the next label. A direct switch between
+  ear pain and headache requires eight consistent predictions. Returning to
+  Idle clears this requirement. Brief wrist jitter is tolerated while the
+  arms are down. Persistent low movement remains eligible for recognition.
+- A portable checkpoint trained with all 20 signs works by itself. Adding
+  `--idle-clips` when training includes a learned Idle class too. Incorrect label order or incompatible weights
   stop loading.
 - The GitHub branch keeps personal recordings, split manifests and new weights
   private. For a source checkout, copy the runnable package's `gestures.npz`
@@ -112,6 +141,16 @@ variants under the same relative filenames in separate directories. The split
 applies to each recording before windowing or augmentation. Keep it fixed
 and omit `--new-split` for repeated runs. The loader verifies fingerprints.
 Select settings on validation data and reserve test data for the final report.
+
+For dedicated recordings of resting posture, supply an `Idle` folder and
+add `--idle-clips` to the training command. Alternatively, pass
+`--rest-segments rest_split.json` with the matching original manifest and
+recordings. The annotation file maps the SHA-256 digest of each reviewed
+little-endian float32 recording to its split, inclusive start frame and
+exclusive stop frame. Training removes the reviewed intervals from symptom
+windows. Add the same option to evaluation to score these spans separately.
+An Idle trial must end in Idle with no confirmed symptom. The trainer also
+accepts `--extra-dim` for a second folder of training-only replays.
 
 If only dizziness data is missing, use `--partial` instead of `--full` during
 training. This produces a supplement that needs the original Keras checkpoint

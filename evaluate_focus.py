@@ -9,6 +9,7 @@ from focus_data import MANIFEST, records
 from focus_model import FocusModel, LABELS, LENGTH, MODEL_FILE, STRICT_CONFIG
 from full_model import FULL_FILE, FULL_CONFIG, FullModel, load_specialist
 from gesture_data import read_clip
+from rest_data import load_rest, rest_span, segments
 from gesture_stream import GestureStream
 
 
@@ -39,6 +40,9 @@ def replay(clips, probs, labels=LABELS, length=LENGTH, **settings):
                 d = stream.classify(next(it))
             if d.state == "Gesture":
                 votes[d.label] += 1
+        # A rest trial must finish Idle without displaying any symptom.
+        if label == "Idle" and not votes and d.state == "Idle":
+            votes["Idle"] = 1
         top = votes.most_common(2)
         chosen = top[0][0] if top and (len(top) == 1 or top[0][1] > top[1][1]) else None
         summary = outcomes[label]
@@ -57,8 +61,9 @@ def replay(clips, probs, labels=LABELS, length=LENGTH, **settings):
     return outcomes, failures
 
 
-def load_clips(data, manifest, split, variant=None, labels=LABELS):
+def load_clips(data, manifest, split, variant=None, labels=LABELS, rest_segments=None):
     clips = []
+    rest = load_rest(rest_segments)
     for rel, label, group in records(data, manifest, labels):
         if group != split or label not in labels:
             continue
@@ -69,6 +74,11 @@ def load_clips(data, manifest, split, variant=None, labels=LABELS):
         else:
             continue
         clips.append((label, raw))
+        if rest:
+            span = rest_span(read_clip(data / rel), split, rest)
+            _, neutral = segments(raw, span, True)
+            if neutral is not None:
+                clips.append(("Idle", neutral))
     if not clips:
         raise ValueError("No matching clips for this split and variant")
     return clips
@@ -90,6 +100,7 @@ def main():
     parser.add_argument("data", type=Path)
     parser.add_argument("--manifest", type=Path, default=MANIFEST)
     parser.add_argument("--weights", type=Path)
+    parser.add_argument("--rest-segments", type=Path, help="Also replay reviewed Idle segments")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--full", action="store_true", help="Evaluate the full webcam model")
     modes.add_argument("--specialist", action="store_true", help="Evaluate only the new portable network")
@@ -105,7 +116,8 @@ def main():
         model = FocusModel(args.weights or MODEL_FILE)
     for folder in [None, *(args.variant or [])]:
         print(args.split, folder or "original")
-        report(load_clips(args.data, args.manifest, args.split, folder, model.labels), model, **settings)
+        clips = load_clips(args.data, args.manifest, args.split, folder, model.labels, args.rest_segments)
+        report(clips, model, **settings)
 
 
 if __name__ == "__main__":

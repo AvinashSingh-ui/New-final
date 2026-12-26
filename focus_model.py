@@ -13,7 +13,7 @@ STRICT_CONFIG = dict(threshold=.70, margin=.30, stable=5)
 MODEL_FILE = ROOT / "focus10.npz"
 
 
-def encode(centered):
+def encode(centered, contact=False):
     """Encode a batch of shoulder-centered sequences, keeping missing-hand masks.
 
     MediaPipe reports x and y as fractions of different image dimensions.
@@ -47,6 +47,19 @@ def encode(centered):
     shape = np.where(detected[:, :, None, None], relative, 0)
     parts = [head, xy[:, 11:13, 1], elbows, wrists, end, palm, depth, dist,
              end[:, 0] - end[:, 1], shape, detected.astype(np.float32)]
+    if contact:
+        # The shared hand-opening motion can follow either headache or ear pain.
+        # Keep signed height relative to the eyes as well as lateral displacement.
+        eyes, ears = xy[:, [2, 5]], xy[:, [7, 8]]
+        index = np.where(detected[..., None], hand_xy[:, :, 8], pose_tip)
+        forehead = eyes.mean(1, keepdims=True) - np.array([0, .1], np.float32)
+        for point in (index, end, wrists):
+            for target in (eyes, ears, forehead):
+                delta = point[:, :, None] - target[:, None]
+                dist = np.linalg.norm(delta, axis=-1)
+                near = dist.argmin(axis=-1)
+                closest = np.take_along_axis(delta, near[..., None, None], axis=2)[:, :, 0]
+                parts.extend([np.abs(closest[..., 0]), closest[..., 1], dist.min(-1)])
     v = np.concatenate([a.reshape(len(p), -1) for a in parts], axis=1)
     return v.reshape(batch, steps, -1).clip(-3, 3).astype(np.float32)
 
@@ -75,11 +88,13 @@ class FocusModel:
         self.labels = tuple(labels)
         self.length = LENGTH
         with np.load(path, allow_pickle=False) as archive:
+            self.contact = int(archive["format"]) == 2
             if (tuple(archive["labels"]) != self.labels or int(archive["length"]) != LENGTH
-                    or int(archive["format"]) != 1):
+                    or int(archive["format"]) not in (1, 2)):
                 raise ValueError("Incompatible checkpoint or label order")
             self.mean, self.std = archive["mean"], archive["std"]
-            if (self.mean.shape != (70,) or self.std.shape != (70,)
+            size = 124 if self.contact else 70
+            if (self.mean.shape != (size,) or self.std.shape != (size,)
                     or not np.isfinite(self.mean).all() or not np.isfinite(self.std).all()
                     or np.any(self.std <= 0)):
                 raise ValueError("Invalid normalization in checkpoint")
@@ -94,6 +109,6 @@ class FocusModel:
             raise ValueError(f"Expected a batch of {LENGTH} centered frames")
         flipped = mirror_sequence(centered.reshape(-1, 258)).reshape(centered.shape)
         both = np.concatenate((centered, flipped))
-        values = ((encode(both) - self.mean) / self.std).clip(-5, 5)
+        values = ((encode(both, self.contact) - self.mean) / self.std).clip(-5, 5)
         original, mirrored = np.split(self.infer(values).numpy(), 2)
         return .5 * (original + mirrored)

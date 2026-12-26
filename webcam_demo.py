@@ -68,7 +68,7 @@ def display_name(name):
 
 
 def draw_ui(frame, decision, debug=False, low_light_active=False,
-            low_light_enabled=True, sensitive=False, fps=0.0, luma=None):
+            low_light_enabled=True, sensitive=False, fps=0.0, luma=None, prompt=None):
     height, width = frame.shape[:2]
     if decision.state == "Gesture":
         title = f"{display_name(decision.label)} ({decision.scores[0][1]:.0%})"
@@ -77,6 +77,8 @@ def draw_ui(frame, decision, debug=False, low_light_active=False,
         title = "Idle - no gesture" if decision.state == "Idle" else decision.state
         color = (245, 225, 180)
     lines = [(title, color, 0.82, 2)]
+    if prompt:
+        lines.append((prompt, (100, 225, 255), 0.64, 2))
     if debug:
         if decision.scores:
             for k, p in decision.scores[:2]:
@@ -113,6 +115,8 @@ def draw_ui(frame, decision, debug=False, low_light_active=False,
         cv2.putText(frame, text, (12, 31 + i * 30), cv2.FONT_HERSHEY_SIMPLEX, scale,
                     text_color, thickness, cv2.LINE_AA)
     footer = "I Calibrate  C Clear  L Low-light  M Mode  D Scores  Q Quit"
+    if prompt:
+        footer = "SPACE Start test    I Calibrate    Q Quit"
     footer_scale = 0.44
     footer_w = cv2.getTextSize(footer, cv2.FONT_HERSHEY_SIMPLEX, footer_scale, 1)[0][0]
     footer_scale *= min(1.0, (width - 20) / max(1, footer_w))
@@ -142,6 +146,8 @@ def main():
                         help="Disable adaptive low-light frame enhancement")
     parser.add_argument("--debug", action="store_true", help="Show top two scores and diagnostics")
     parser.add_argument("--save-idle", type=Path, help="Optionally save I-key calibration clips in this Idle folder")
+    parser.add_argument("--verify", action="store_true",
+                        help="Check all signs on your webcam and save a local CSV of results")
     args = parser.parse_args()
     if not (0.0 < args.det_conf <= 1.0 and 0.0 < args.track_conf <= 1.0):
         parser.error("--det-conf and --track-conf must be in (0, 1].")
@@ -159,6 +165,13 @@ def main():
     sensitive = bool(args.sensitive)
     threshold, margin, stable = SENSITIVE_CONFIG if sensitive else strict_cfg
     stream = GestureStream(classes, length, threshold, margin, stable)
+    check = None
+    if args.verify:
+        from camera_check import CameraCheck
+        check = CameraCheck()
+        if not (set(check.targets) - {"Idle"}).issubset(classes):
+            parser.error("--verify needs a model with all 20 gestures")
+        print(f"Press SPACE for each test. Local results go to {check.path}")
     enhancer = LowLightEnhancer()
     low_light_enabled = not args.no_low_light
     print(f"Loaded {mode}, {length} frames. Press I while resting to calibrate.")
@@ -248,6 +261,7 @@ def main():
                         sensitive=sensitive,
                         fps=fps,
                         luma=luma,
+                        prompt=check.update(decision, luma, now, stream) if check else None,
                     ),
                 )
                 key = cv2.waitKey(1) & 0xff
@@ -255,6 +269,12 @@ def main():
                     key += 32
                 if key in (ord("q"), 27) or cv2.getWindowProperty(title, cv2.WND_PROP_VISIBLE) < 1:
                     break
+                if check:
+                    if key == ord(" ") and capture is None and not message_frames:
+                        if check.start(time.perf_counter()):
+                            stream.reset()
+                    if key != ord("i") or check.started is not None:
+                        continue
                 if key == ord("i"):
                     stream.reset()
                     capture, message_frames = [], 0

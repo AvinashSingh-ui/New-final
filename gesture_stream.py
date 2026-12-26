@@ -6,6 +6,8 @@ import numpy as np
 
 from gesture_data import FEATURES, normalize_landmarks
 
+HEAD_PAIR = frozenset({"I_have_Ear_pain", "I_have_headche"})
+
 
 @dataclass(frozen=True)
 class Decision:
@@ -94,6 +96,8 @@ class GestureStream:
         self.streak = self.rest = self.drop_streak = 0
         self.prev_arms = None
         self.prev_was_low = False
+        self.last_gesture = None
+        self.low_motion = deque(maxlen=5)
 
     def calibrate(self, frames):
         """An optional user-marked resting posture, kept only for this session."""
@@ -120,11 +124,17 @@ class GestureStream:
         arms, hands, down = position
         # Avoid swallowing active low gestures (e.g. knee/back/stomach pain,
         # itching, shivering, tingling hands) as Idle while arms are moving.
-        moving_while_low = (
-            self.prev_was_low
-            and self.prev_arms is not None
-            and float(np.max(np.linalg.norm(arms - self.prev_arms, axis=1))) > .06
-        )
+        # A single wrist jump is common when dim tracking alternates between
+        # hand and pose landmarks. Sustained motion or a large movement is active.
+        moving_while_low = False
+        if down and self.prev_was_low and self.prev_arms is not None:
+            speed = float(np.max(np.linalg.norm(arms - self.prev_arms, axis=1)))
+            self.low_motion.append(speed)
+            moving_while_low = speed > .15 or (
+                sum(v > .06 for v in self.low_motion) >= 3
+            )
+        else:
+            self.low_motion.clear()
         matched = False
         if self.profile is not None:
             center, visible = self.profile
@@ -140,6 +150,7 @@ class GestureStream:
             if self.rest >= self.rest_frames:
                 self.sequence.clear()
                 self.candidate, self.streak, self.average = None, 0, None
+                self.last_gesture = None
                 return Decision("Idle", "Idle")
             self.candidate, self.streak = None, 0
             self.sequence.append(normalized)
@@ -205,7 +216,13 @@ class GestureStream:
             return Decision("Unclear - raise hand near head", scores=top)
         self.streak = self.streak + 1 if self.candidate == best else 1
         self.candidate = best
-        if self.streak < self.stable:
-            return Decision("Checking gesture", scores=top)
         label = self.classes[best]
+        required = self.stable
+        if label in HEAD_PAIR and self.last_gesture in HEAD_PAIR and label != self.last_gesture:
+            # Both gestures open the hands after contact. A brief change during release
+            # should clear the display instead of flashing the other symptom.
+            required = max(8, 2 * self.stable)
+        if self.streak < required:
+            return Decision("Checking gesture", scores=top)
+        self.last_gesture = label if label != "Idle" else None
         return Decision("Idle" if label == "Idle" else "Gesture", label, top)

@@ -15,3 +15,4 @@ replay.json
 *.npy
 focus_split.json
 *_split.json
+camera_check_*.csv

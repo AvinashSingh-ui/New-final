@@ -49,7 +49,7 @@ class FullTests(unittest.TestCase):
     def test_bad_label_order_and_ten_sign_weights_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "model.npz"
-            for labels in (LABELS, PARTIAL_SIGNS[::-1], ALL_SIGNS[::-1], CLASSES):
+            for labels in (LABELS, PARTIAL_SIGNS[::-1], ALL_SIGNS[::-1], CLASSES[::-1]):
                 np.savez(path, labels=labels)
                 with self.assertRaisesRegex(ValueError, "Expected 20 signs"):
                     load_specialist(path)
