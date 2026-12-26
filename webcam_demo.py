@@ -1,10 +1,9 @@
-"""Live demo for ten gestures plus Idle, with an optional legacy model."""
+"""Webcam translation for 20 gestures plus Idle, with optional Focus 10."""
 import argparse
 from datetime import datetime
 import os
 from pathlib import Path
 import time
-from zipfile import is_zipfile
 
 os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
 import cv2
@@ -12,11 +11,33 @@ import mediapipe as mp
 import numpy as np
 
 from gesture_data import ROOT, extract_landmarks
-from focus_model import FocusModel, LABELS, LENGTH, MODEL_FILE, STRICT_CONFIG
+from focus_model import FocusModel, LABELS, MODEL_FILE, STRICT_CONFIG
+from full_model import FULL_CONFIG, FULL_FILE, FullModel
 from gesture_stream import GestureStream, Decision
 from low_light import LowLightEnhancer, camera_size
 
 SENSITIVE_CONFIG = (0.45, 0.18, 2)
+LEGACY_CONFIG = dict(threshold=.55, margin=.30, stable=3)
+
+
+def select_model(args):
+    if args.focus10:
+        return FocusModel(), "Focus 10 + Idle", STRICT_CONFIG
+    if args.legacy or args.model_dir is not None:
+        model = FullModel(folder=args.model_dir or ROOT, custom=args.model_dir is not None)
+        return model, model.mode, LEGACY_CONFIG
+    path = args.weights
+    if path is not None:
+        # Existing custom ten-sign checkpoints remain usable by explicit request.
+        with np.load(path, allow_pickle=False) as archive:
+            if tuple(archive["labels"]) == LABELS:
+                return FocusModel(path), "Focus 10 + Idle", STRICT_CONFIG
+    elif FULL_FILE.is_file():
+        path = FULL_FILE
+    else:
+        print("gestures.npz is absent. Using the original 20-gesture checkpoint.")
+    model = FullModel(path)
+    return model, model.mode, FULL_CONFIG if path else LEGACY_CONFIG
 
 
 def get_working_camera(preferred_idx=0):
@@ -104,12 +125,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--camera", type=int, default=0)
     models = parser.add_mutually_exclusive_group()
+    models.add_argument("--focus10", action="store_true", help="Use the previous ten-sign model")
     models.add_argument("--legacy", action="store_true", help="Run the original 20 gestures + Idle")
     models.add_argument("--model-dir", type=Path, help="Run a legacy Keras bundle from this directory")
-    models.add_argument("--weights", type=Path, help="Use an alternative ten-gesture .npz file")
-    parser.add_argument("--threshold", type=float, help="Minimum score (default 0.70, legacy 0.55)")
-    parser.add_argument("--margin", type=float, default=.30, help="Minimum top-two probability gap")
-    parser.add_argument("--stable", type=int, help="Consecutive decisive predictions (default 5, legacy 3)")
+    models.add_argument("--weights", type=Path, help="Load a portable .npz checkpoint")
+    parser.add_argument("--threshold", type=float, help="Minimum prediction score")
+    parser.add_argument("--margin", type=float, help="Minimum top-two probability gap")
+    parser.add_argument("--stable", type=int, help="Consecutive decisive predictions")
     parser.add_argument("--sensitive", action="store_true",
                         help="Start in Sensitive mode (threshold 0.45, margin 0.18, stable 2)")
     parser.add_argument("--det-conf", type=float, default=.45,
@@ -125,32 +147,20 @@ def main():
         parser.error("--det-conf and --track-conf must be in (0, 1].")
     if args.weights is not None and not args.weights.is_file():
         parser.error(f"Cannot find checkpoint {args.weights}")
-    legacy = args.legacy or args.model_dir is not None
-    if not legacy and args.weights is None and not MODEL_FILE.is_file():
-        if any(is_zipfile(ROOT / name) for name in ("gesture_model_best.keras", "gesture_model.keras")):
-            print("focus10.npz is absent. Starting the original legacy model. "
-                  "Use the supplied Windows package for Focus 10.")
-            legacy = True
-        else:
-            parser.error("Missing focus10.npz. Extract the full runnable package, supply --weights, "
-                         "or run git lfs pull and use --legacy.")
-    if legacy:
-        from gesture_model import load_bundle
-        model, classes, scaler = load_bundle(args.model_dir or ROOT)
-        length = model.input_shape[1]
-    else:
-        model = FocusModel(args.weights or MODEL_FILE)
-        classes, length = LABELS, LENGTH
-    default_threshold = .55 if legacy else STRICT_CONFIG["threshold"]
-    default_stable = 3 if legacy else STRICT_CONFIG["stable"]
-    strict_cfg = (default_threshold if args.threshold is None else args.threshold, args.margin,
-                  default_stable if args.stable is None else args.stable)
+    if args.focus10 and not MODEL_FILE.is_file():
+        parser.error("Missing focus10.npz for --focus10.")
+    try:
+        model, mode, config = select_model(args)
+    except (ValueError, KeyError, OSError) as exc:
+        parser.error(f"Cannot load gesture model: {exc}")
+    classes, length = model.labels, model.length
+    strict_cfg = tuple(config[key] if getattr(args, key) is None else getattr(args, key)
+                       for key in ("threshold", "margin", "stable"))
     sensitive = bool(args.sensitive)
     threshold, margin, stable = SENSITIVE_CONFIG if sensitive else strict_cfg
     stream = GestureStream(classes, length, threshold, margin, stable)
     enhancer = LowLightEnhancer()
     low_light_enabled = not args.no_low_light
-    mode = "Legacy 20 + Idle" if legacy else "Focus 10 + Idle"
     print(f"Loaded {mode}, {length} frames. Press I while resting to calibrate.")
     print(f"Mode: {'Sensitive' if sensitive else 'Strict'} | Low-light boost: {'ON' if low_light_enabled else 'OFF'}")
     cap = get_working_camera(args.camera)
@@ -218,11 +228,7 @@ def main():
                     decision = stream.observe(raw)
                     if decision is None:
                         sequence = np.stack(stream.sequence)
-                        if legacy:
-                            x = scaler.transform(sequence).astype(np.float32)
-                            probs = model(x[None], training=False).numpy()[0]
-                        else:
-                            probs = model.predict(sequence[None])[0]
+                        probs = model.predict(sequence[None])[0]
                         decision = stream.classify(probs)
                 display_frame = work_frame.copy() if low_light_active else frame
                 if results is not None:

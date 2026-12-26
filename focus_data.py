@@ -21,7 +21,7 @@ def ranked(paths):
     return signature, [p for _, p in items]
 
 
-def records(data, manifest=MANIFEST):
+def records(data, manifest=MANIFEST, labels=LABELS):
     if not Path(manifest).is_file():
         raise ValueError("Missing split manifest. Train with --new-split and --manifest first.")
     plan = json.loads(Path(manifest).read_text(encoding="utf-8"))
@@ -31,15 +31,20 @@ def records(data, manifest=MANIFEST):
             raise ValueError(f"Recordings changed for {name}. Make a new split before training.")
         for p, split in zip(paths, entry["split"]):
             if split in ("train", "val", "test"):
-                yield p.relative_to(data), name if name in LABELS else "Other", split
+                yield p.relative_to(data), name if name in labels else "Other", split
 
 
-def make_manifest(data, output, seed=42):
+def make_manifest(data, output, seed=42, labels=LABELS):
     """Create a separate recording split for a new dataset after duplicate review."""
     rng = np.random.default_rng(seed)
     files = {d.name: sorted(d.rglob("*.npy")) for d in sorted(data.iterdir())
              if d.is_dir() and any(d.rglob("*.npy"))}
-    if not set(LABELS[:-1]).issubset(files) or not set(files).difference(LABELS[:-1]):
+    if "Other" not in labels:
+        files = {k: v for k, v in files.items() if k in labels}
+        missing = sorted(set(labels) - set(files))
+        if missing:
+            raise ValueError(f"Missing recordings for {missing}")
+    elif not set(labels[:-1]).issubset(files) or not set(files).difference(labels[:-1]):
         raise ValueError("Include all ten gestures plus at least one negative class.")
     issues = audit_clips(files)
     if issues:

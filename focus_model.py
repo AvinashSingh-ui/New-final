@@ -1,4 +1,4 @@
-"""Portable 10-sign model. The eleventh output is a rejection class, never a symptom."""
+"""Portable temporal classifier. Focus 10 reserves its last output for rejection."""
 
 import numpy as np
 
@@ -51,7 +51,7 @@ def encode(centered):
     return v.reshape(batch, steps, -1).clip(-3, 3).astype(np.float32)
 
 
-def build_network(features):
+def build_network(features, outputs=len(LABELS)):
     import keras
     from keras import layers as L
     x = inp = keras.Input((LENGTH, features))
@@ -66,18 +66,24 @@ def build_network(features):
     x = L.Concatenate()([L.GlobalAveragePooling1D()(x), L.GlobalMaxPooling1D()(x)])
     x = L.Dense(48, activation="gelu")(x)
     x = L.Dropout(.25)(x)
-    return keras.Model(inp, L.Dense(len(LABELS), activation="softmax")(x))
+    return keras.Model(inp, L.Dense(outputs, activation="softmax")(x))
 
 
 class FocusModel:
-    def __init__(self, path=MODEL_FILE):
+    def __init__(self, path=MODEL_FILE, labels=LABELS):
         import tensorflow as tf
+        self.labels = tuple(labels)
+        self.length = LENGTH
         with np.load(path, allow_pickle=False) as archive:
-            if (tuple(archive["labels"]) != LABELS or int(archive["length"]) != LENGTH
+            if (tuple(archive["labels"]) != self.labels or int(archive["length"]) != LENGTH
                     or int(archive["format"]) != 1):
-                raise ValueError("Incompatible Focus 10 model or label order")
+                raise ValueError("Incompatible checkpoint or label order")
             self.mean, self.std = archive["mean"], archive["std"]
-            self.model = build_network(len(self.mean))
+            if (self.mean.shape != (70,) or self.std.shape != (70,)
+                    or not np.isfinite(self.mean).all() or not np.isfinite(self.std).all()
+                    or np.any(self.std <= 0)):
+                raise ValueError("Invalid normalization in checkpoint")
+            self.model = build_network(len(self.mean), len(self.labels))
             self.model.set_weights([archive[f"w{i}"] for i in range(len(self.model.weights))])
         self.infer = tf.function(lambda x: self.model(x, training=False),
                                  input_signature=[tf.TensorSpec((None, LENGTH, len(self.mean)), tf.float32)])

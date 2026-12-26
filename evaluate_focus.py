@@ -7,6 +7,7 @@ import numpy as np
 
 from focus_data import MANIFEST, records
 from focus_model import FocusModel, LABELS, LENGTH, MODEL_FILE, STRICT_CONFIG
+from full_model import FULL_FILE, FULL_CONFIG, FullModel, load_specialist
 from gesture_data import read_clip
 from gesture_stream import GestureStream
 
@@ -15,22 +16,22 @@ def probabilities(clips, model):
     # Batch inference offline. The decision pass below still processes every frame in order.
     windows = []
     for _, raw in clips:
-        stream = GestureStream(LABELS, LENGTH)
+        stream = GestureStream(model.labels, model.length)
         for row in raw:
             if stream.observe(row) is None:
                 windows.append(np.stack(stream.sequence))
     if not windows:
-        return np.empty((0, len(LABELS)))
+        return np.empty((0, len(model.labels)))
     return np.concatenate([model.predict(np.stack(windows[i:i+256]))
                            for i in range(0, len(windows), 256)])
 
 
-def replay(clips, probs, **settings):
+def replay(clips, probs, labels=LABELS, length=LENGTH, **settings):
     outcomes = defaultdict(Counter)
     failures = Counter()
     it = iter(probs)
     for label, raw in clips:
-        stream = GestureStream(LABELS, LENGTH, **{**STRICT_CONFIG, **settings})
+        stream = GestureStream(labels, length, **{**STRICT_CONFIG, **settings})
         votes = Counter()
         for row in raw:
             d = stream.observe(row)
@@ -56,10 +57,10 @@ def replay(clips, probs, **settings):
     return outcomes, failures
 
 
-def load_clips(data, manifest, split, variant=None):
+def load_clips(data, manifest, split, variant=None, labels=LABELS):
     clips = []
-    for rel, label, group in records(data, manifest):
-        if group != split:
+    for rel, label, group in records(data, manifest, labels):
+        if group != split or label not in labels:
             continue
         if variant is None:
             raw = read_clip(data / rel)[::2]
@@ -74,10 +75,10 @@ def load_clips(data, manifest, split, variant=None):
 
 
 def report(clips, model, **settings):
-    outcomes, failures = replay(clips, probabilities(clips, model), **settings)
+    outcomes, failures = replay(clips, probabilities(clips, model), model.labels, model.length, **settings)
     print("label | clips | correct | wrong | abstain | any wrong display")
-    total = sum((outcomes[label] for label in LABELS[:-1]), Counter())
-    for label in (*LABELS, "Supported"):
+    total = sum((outcomes[label] for label in model.labels if label not in ("Other", "Idle")), Counter())
+    for label in (*model.labels, "Supported"):
         counts = total if label == "Supported" else outcomes[label]
         print(label, *(counts[k] for k in ("n", "correct", "wrong", "abstain", "any_wrong")), sep=" | ")
     for (label, shown), n in failures.most_common():
@@ -88,14 +89,23 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("data", type=Path)
     parser.add_argument("--manifest", type=Path, default=MANIFEST)
-    parser.add_argument("--weights", type=Path, default=MODEL_FILE)
+    parser.add_argument("--weights", type=Path)
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--full", action="store_true", help="Evaluate the full webcam model")
+    modes.add_argument("--specialist", action="store_true", help="Evaluate only the new portable network")
     parser.add_argument("--split", choices=["val", "test"], default="val")
     parser.add_argument("--variant", type=Path, nargs="*", help="Half-rate replays with matching names")
     args = parser.parse_args()
-    model = FocusModel(args.weights)
+    settings = STRICT_CONFIG
+    if args.full or args.specialist:
+        path = args.weights or FULL_FILE
+        model = load_specialist(path) if args.specialist else FullModel(path)
+        settings = FULL_CONFIG
+    else:
+        model = FocusModel(args.weights or MODEL_FILE)
     for folder in [None, *(args.variant or [])]:
         print(args.split, folder or "original")
-        report(load_clips(args.data, args.manifest, args.split, folder), model)
+        report(load_clips(args.data, args.manifest, args.split, folder, model.labels), model, **settings)
 
 
 if __name__ == "__main__":
